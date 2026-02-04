@@ -37,6 +37,8 @@ License
 #include "tetQuadrature.H"
 #include "lineQuadrature.H"
 
+#include "fixedVoltageFvPatchScalarField.H"
+
 namespace Foam
 {
 
@@ -4291,6 +4293,686 @@ tmp<volTensorField> LRE::gradGlobalCholesky
 
     return tgradD;
 }
+
+tmp<volVectorField> LRE::grad(const volScalarField& V) const
+{
+    if (useQRDecomposition_)
+    {
+        if (useGlobalStencils_)
+        {
+            return gradGlobalQR(V);
+        }
+        else
+        {
+            return gradQR(V);
+        }
+    }
+    else
+    {
+        if (useGlobalStencils_)
+        {
+            return gradGlobalCholesky(V);
+        }
+        else
+        {
+            return gradCholesky(V);
+        }
+    }
+}
+
+autoPtr<List<List<vector>>> LRE::gradScalarQuad
+(
+    const volScalarField& V
+) const
+{
+    if (debug)
+    {
+        InfoInFunction << "start" << endl;
+    }
+
+    const fvMesh& mesh = mesh_;
+
+    // Gauss point locations on each face
+    const CompactListList<point>& faceQP = faceQuadPoints();
+
+    // Return field: face -> GP -> grad(V)
+    autoPtr<List<List<vector>>> tgradVGP
+    (
+        new List<List<vector>>(mesh.nFaces())
+    );
+    List<List<vector>>& gradVGP = tgradVGP.ref();
+
+    forAll(gradVGP, i)
+    {
+        gradVGP[i].setSize(faceQP[i].size());
+        forAll(gradVGP[i], gpI)
+        {
+            gradVGP[i][gpI] = vector::zero;
+        }
+    }
+
+    // Stencils and QR coefficients
+    const scalarField& VI = V;
+    const List<labelList>& stencils = globalFaceStencils();
+    const List<CompactListList<vector>>& pointQRGradCoeffs =
+        QRGradFaceGPCoeffs();
+
+    // MPI: collect off-processor data
+    Map<scalar> globalV;
+    requestGlobalStencilData(VI, globalV);
+
+    // =====================
+    // Interior faces
+    // =====================
+    forAll(mesh.owner(), faceI)
+    {
+        const labelList& curStencil = stencils[faceI];
+        const List<point>& fGP = faceQP[faceI];
+
+        forAll(fGP, pointI)
+        {
+            forAll(curStencil, cI)
+            {
+                const label neiGlobalCellI = curStencil[cI];
+
+                if (globalCells_.isLocal(neiGlobalCellI))
+                {
+                    const label neiLocalCellI =
+                        globalCells_.toLocal(neiGlobalCellI);
+
+                    gradVGP[faceI][pointI] +=
+                        pointQRGradCoeffs[faceI][pointI][cI]
+                      * VI[neiLocalCellI];
+                }
+                else
+                {
+                    gradVGP[faceI][pointI] +=
+                        pointQRGradCoeffs[faceI][pointI][cI]
+                      * globalV[neiGlobalCellI];
+                }
+            }
+        }
+    }
+
+    // =====================
+    // Boundary faces
+    // =====================
+    forAll(V.boundaryField(), patchI)
+    {
+        const polyPatch& pp = mesh.boundaryMesh()[patchI];
+
+        if (isA<emptyPolyPatch>(pp))
+        {
+            continue;
+        }
+        else if
+        (
+            pp.type() == symmetryPolyPatch::typeName
+         || pp.type() == symmetryPlanePolyPatch::typeName
+        )
+        {
+            const vectorField pNormal(mesh.boundary()[patchI].nf());
+
+            forAll(mesh.boundaryMesh()[patchI], faceI)
+            {
+                const label globalFaceID =
+                    faceI + V.boundaryField()[patchI].patch().start();
+
+                const labelList& curStencil = stencils[globalFaceID];
+                const List<point>& fGP = faceQP[globalFaceID];
+                const label stencilSize = curStencil.size();
+
+                forAll(fGP, pointI)
+                {
+                    forAll(curStencil, cI)
+                    {
+                        const label neiGlobalCellI = curStencil[cI];
+
+                        scalar VVal;
+
+                        if (globalCells_.isLocal(neiGlobalCellI))
+                        {
+                            VVal = VI[globalCells_.toLocal(neiGlobalCellI)];
+                        }
+                        else
+                        {
+                            VVal = globalV[neiGlobalCellI];
+                        }
+
+                        // original contribution
+                        gradVGP[globalFaceID][pointI] +=
+                            pointQRGradCoeffs[globalFaceID][pointI][cI]
+                          * VVal;
+
+                        // mirrored contribution (scalar is invariant)
+                        gradVGP[globalFaceID][pointI] +=
+                            pointQRGradCoeffs
+                                [globalFaceID][pointI][cI + stencilSize]
+                          * VVal;
+                    }
+                }
+            }
+        }
+        else if
+        (   
+            isA<fixedVoltageFvPatchScalarField>(V.boundaryField()[patchI])
+        )
+        {
+            if (!includePatchInStencils_[patchI])
+            {
+                FatalErrorInFunction
+                    << "fixedValue should have ghost points"
+                    << exit(FatalError);
+            }
+
+            const fixedVoltageFvPatchScalarField& patchField =
+                refCast<const fixedVoltageFvPatchScalarField>
+                (
+                    V.boundaryField()[patchI]
+                );
+
+            autoPtr<CompactListList<scalar>> patchQuadratureValues =
+                patchField.evaluateQuadrature(faceQP);
+
+            const CompactListList<scalar>& quadVals =
+                patchQuadratureValues();
+
+            forAll(mesh.boundaryMesh()[patchI], faceI)
+            {
+                const label globalFaceID =
+                    faceI + V.boundaryField()[patchI].patch().start();
+
+                const labelList& curStencil = stencils[globalFaceID];
+                const List<point>& fGP = faceQP[globalFaceID];
+
+                forAll(fGP, pointI)
+                {
+                    forAll(curStencil, cI)
+                    {
+                        const label neiGlobalCellI = curStencil[cI];
+
+                        if (globalCells_.isLocal(neiGlobalCellI))
+                        {
+                            gradVGP[globalFaceID][pointI] +=
+                                pointQRGradCoeffs
+                                    [globalFaceID][pointI][cI]
+                              * VI[globalCells_.toLocal(neiGlobalCellI)];
+                        }
+                        else
+                        {
+                            gradVGP[globalFaceID][pointI] +=
+                                pointQRGradCoeffs
+                                    [globalFaceID][pointI][cI]
+                              * globalV[neiGlobalCellI];
+                        }
+                    }
+
+                    // ghost point contribution
+                    const label ghostID = curStencil.size();
+                    gradVGP[globalFaceID][pointI] +=
+                        pointQRGradCoeffs
+                            [globalFaceID][pointI][ghostID]
+                      * quadVals[faceI][pointI];
+                }
+            }
+        }
+        else if
+        (
+            V.boundaryField()[patchI].type() == "zeroGradient"
+            // isA<zeroGradientFvPatchScalarField>(V.boundaryField()[patchI])
+        )
+        {
+            // zeroGradient: NO ghost points
+
+            forAll(mesh.boundaryMesh()[patchI], faceI)
+            {
+                const label globalFaceID =
+                    faceI + V.boundaryField()[patchI].patch().start();
+
+                const labelList& curStencil = stencils[globalFaceID];
+                const List<point>& fGP = faceQP[globalFaceID];
+
+                // Owner cell is always stencil[0] in LRE
+                const label ownerGlobal = curStencil[0];
+
+                scalar ownerValue;
+                if (globalCells_.isLocal(ownerGlobal))
+                {
+                    ownerValue = VI[globalCells_.toLocal(ownerGlobal)];
+                }
+                else
+                {
+                    ownerValue = globalV[ownerGlobal];
+                }
+
+                forAll(fGP, pointI)
+                {
+                    // interior contributions
+                    forAll(curStencil, cI)
+                    {
+                        const label neiGlobalCellI = curStencil[cI];
+
+                        if (globalCells_.isLocal(neiGlobalCellI))
+                        {
+                            gradVGP[globalFaceID][pointI] +=
+                                pointQRGradCoeffs
+                                    [globalFaceID][pointI][cI]
+                            * VI[globalCells_.toLocal(neiGlobalCellI)];
+                        }
+                        else
+                        {
+                            gradVGP[globalFaceID][pointI] +=
+                                pointQRGradCoeffs
+                                    [globalFaceID][pointI][cI]
+                            * globalV[neiGlobalCellI];
+                        }
+                    }
+
+                    // ghost contribution: V_ghost = V_owner
+                    const label ghostID = curStencil.size();
+                    gradVGP[globalFaceID][pointI] +=
+                        pointQRGradCoeffs
+                            [globalFaceID][pointI][ghostID]
+                    * ownerValue;
+                }
+            }
+        }
+        else
+        {
+            NotImplemented;
+        }
+    }
+
+    if (debug)
+    {
+        InfoInFunction << "end" << endl;
+    }
+
+    return tgradVGP;
+}
+
+tmp<volVectorField> LRE::gradQR(const volScalarField& V) const
+{
+    if (debug)
+    {
+        InfoInFunction << "start" << endl;
+    }
+
+    const fvMesh& mesh = mesh_;
+
+    // Campo de salida
+    tmp<volVectorField> tgradV
+    (
+        new volVectorField
+        (
+            IOobject
+            (
+                "grad(" + V.name() + ")",
+                mesh.time().timeName(),
+                mesh,
+                IOobject::NO_READ,
+                IOobject::AUTO_WRITE
+            ),
+            mesh,
+            dimensionedVector("0", V.dimensions()/dimLength, Zero),
+            "zeroGradient"
+        )
+    );
+    volVectorField& gradV = tgradV.ref();
+
+    const polyBoundaryMesh& boundaryMesh = mesh.boundaryMesh();
+    const List<DynamicList<label>>& stencils = this->stencils();
+    const List<DynamicList<label>>& stencilsBoundaryFaces =
+        this->stencilsBoundaryFaces();
+    const CompactListList<vector>& QRGradCoeffs = this->QRGradCoeffs();
+
+    forAll(stencils, cellI)
+    {
+        const DynamicList<label>& curStencil = stencils[cellI];
+        const label Nn =
+            curStencil.size() + stencilsBoundaryFaces[cellI].size();
+
+        for (label cI = 0; cI < Nn; cI++)
+        {
+            if (cI < curStencil.size())
+            {
+                gradV[cellI] +=
+                    QRGradCoeffs[cellI][cI] * V[curStencil[cI]];
+            }
+            else
+            {
+                const label i = cI - curStencil.size();
+                const label globalFaceID = stencilsBoundaryFaces[cellI][i];
+
+                scalar boundaryV = 0.0;
+
+                forAll(boundaryMesh, patchI)
+                {
+                    if
+                    (
+                        includePatchInStencils_[patchI]
+                     && boundaryMesh[patchI].type()
+                        != emptyPolyPatch::typeName
+                     && !boundaryMesh[patchI].coupled()
+                    )
+                    {
+                        const label start = boundaryMesh[patchI].start();
+                        const label nFaces = boundaryMesh[patchI].nFaces();
+
+                        if (globalFaceID >= start
+                         && globalFaceID < start + nFaces)
+                        {
+                            const label k = globalFaceID - start;
+                            boundaryV = V.boundaryField()[patchI][k];
+                        }
+                    }
+                }
+
+                gradV[cellI] +=
+                    QRGradCoeffs[cellI][cI] * boundaryV;
+            }
+        }
+    }
+
+    gradV.correctBoundaryConditions();
+
+    if (debug)
+    {
+        InfoInFunction << "end" << endl;
+    }
+
+    return tgradV;
+}
+
+tmp<volVectorField> LRE::gradGlobalQR(const volScalarField& V) const
+{
+    if (debug)
+    {
+        InfoInFunction << "start" << endl;
+    }
+
+    const fvMesh& mesh = mesh_;
+
+    // Campo de salida
+    tmp<volVectorField> tgradV
+    (
+        new volVectorField
+        (
+            IOobject
+            (
+                "grad(" + V.name() + ")",
+                mesh.time().timeName(),
+                mesh,
+                IOobject::NO_READ,
+                IOobject::AUTO_WRITE
+            ),
+            mesh,
+            dimensionedVector("0", V.dimensions()/dimLength, Zero),
+            "zeroGradient"
+        )
+    );
+    volVectorField& gradV = tgradV.ref();
+
+    const List<labelList>& stencils = globalCellStencils();
+    const CompactListList<vector>& QRGradCoeffs = this->QRGradCoeffs();
+    const scalarField& VI = V;
+
+    // Collect VI for off-processor cells in the stencils
+    Map<scalar> globalVI;
+    requestGlobalStencilData(VI, globalVI);
+
+    forAll(stencils, localCellI)
+    {
+        const labelList& curStencil = stencils[localCellI];
+
+        for (label cI = 0; cI < curStencil.size(); cI++)
+        {
+            const label neiGlobalCellI = curStencil[cI];
+
+            if (globalCells_.isLocal(neiGlobalCellI))
+            {
+                const label neiLocalCellI =
+                    globalCells_.toLocal(neiGlobalCellI);
+
+                gradV[localCellI] +=
+                    QRGradCoeffs[localCellI][cI] * VI[neiLocalCellI];
+            }
+            else
+            {
+                gradV[localCellI] +=
+                    QRGradCoeffs[localCellI][cI] * globalVI[neiGlobalCellI];
+            }
+        }
+
+        // Aporte de la propia celda
+        gradV[localCellI] +=
+            QRGradCoeffs[localCellI][curStencil.size()] * VI[localCellI];
+    }
+
+    gradV.correctBoundaryConditions();
+
+    if (debug)
+    {
+        InfoInFunction << "end" << endl;
+    }
+
+    return tgradV;
+}
+
+tmp<volVectorField> LRE::gradCholesky(const volScalarField& V) const
+{
+    if (debug)
+    {
+        Info << "LRE::gradCholesky(...)" << endl;
+    }
+
+    const fvMesh& mesh = mesh_;
+
+    // Prepare the return field
+    tmp<volVectorField> tgradV
+    (
+        new volVectorField
+        (
+            IOobject
+            (
+                "grad(" + V.name() + ")",
+                mesh.time().timeName(),
+                mesh,
+                IOobject::NO_READ,
+                IOobject::AUTO_WRITE
+            ),
+            mesh,
+            dimensionedVector("0", V.dimensions()/dimLength, Zero),
+            "zeroGradient"
+        )
+    );
+    volVectorField& gradV = tgradV.ref();
+
+    const polyBoundaryMesh& boundaryMesh = mesh.boundaryMesh();
+    const List<DynamicList<label>>& stencils = this->stencils();
+    const List<DynamicList<label>>& stencilsBoundaryFaces =
+        this->stencilsBoundaryFaces();
+    const List<Eigen::LLT<Eigen::MatrixXd>>& cholesky = this->cholesky();
+    const List<Eigen::MatrixXd>& Qhat = this->Qhat();
+    const List<Eigen::DiagonalMatrix<double, Eigen::Dynamic>>& sqrtW =
+        this->sqrtW();
+
+    forAll(stencils, cellI)
+    {
+        const DynamicList<label>& curStencil = stencils[cellI];
+        const label Nn =
+            curStencil.size() + stencilsBoundaryFaces[cellI].size();
+
+        // Prepare right-hand side vector (y)
+        Eigen::VectorXd y(Nn);
+
+        for (label cI = 0; cI < Nn; cI++)
+        {
+            if (cI < curStencil.size())
+            {
+                y[cI] = V[curStencil[cI]];
+            }
+            else
+            {
+                const label i = cI - curStencil.size();
+                const label globalFaceID = stencilsBoundaryFaces[cellI][i];
+
+                forAll(boundaryMesh, patchI)
+                {
+                    if
+                    (
+                        includePatchInStencils_[patchI]
+                     && boundaryMesh[patchI].type()
+                     != emptyPolyPatch::typeName
+                     && !boundaryMesh[patchI].coupled()
+                    )
+                    {
+                        const label start = boundaryMesh[patchI].start();
+                        const label nFaces = boundaryMesh[patchI].nFaces();
+
+                        if
+                        (
+                            globalFaceID >= start
+                         && globalFaceID < start + nFaces
+                        )
+                        {
+                            const label k = globalFaceID - start;
+                            y[cI] = V.boundaryField()[patchI][k];
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute y_hat = W^{1/2} * y
+        const Eigen::VectorXd yhat =
+            sqrtW[cellI].diagonal().array() * y.array();
+
+        // Compute Q^T W y
+        const Eigen::VectorXd QTWy =
+            Qhat[cellI].transpose() * yhat;
+
+        // Solve for A
+        const Eigen::VectorXd z =
+            cholesky[cellI].matrixL().solve(QTWy);
+        const Eigen::VectorXd A =
+            cholesky[cellI].matrixU().solve(z);
+
+        // Extract gradient components
+        gradV[cellI].x() = A[1];
+        gradV[cellI].y() = A[2];
+        gradV[cellI].z() = A[3];
+    }
+
+    gradV.correctBoundaryConditions();
+
+    if (debug)
+    {
+        Info << "LRE::gradCholesky(...): end" << endl;
+    }
+
+    return tgradV;
+}
+
+
+tmp<volVectorField> LRE::gradGlobalCholesky(const volScalarField& V) const
+{
+    if (debug)
+    {
+        InfoInFunction
+            << "start" << endl;
+    }
+
+    const fvMesh& mesh = mesh_;
+
+    // Prepare the return field
+    tmp<volVectorField> tgradV
+    (
+        new volVectorField
+        (
+            IOobject
+            (
+                "grad(" + V.name() + ")",
+                mesh.time().timeName(),
+                mesh,
+                IOobject::NO_READ,
+                IOobject::AUTO_WRITE
+            ),
+            mesh,
+            dimensionedVector("0", V.dimensions()/dimLength, Zero),
+            "zeroGradient"
+        )
+    );
+    volVectorField& gradV = tgradV.ref();
+
+    const List<labelList>& stencils = globalCellStencils();
+    const List<Eigen::LLT<Eigen::MatrixXd>>& cholesky = this->cholesky();
+    const List<Eigen::MatrixXd>& Qhat = this->Qhat();
+    const List<Eigen::DiagonalMatrix<double, Eigen::Dynamic>>& sqrtW =
+        this->sqrtW();
+    const scalarField& VI = V;
+
+    // Collect VI for off-processor cells in the stencils
+    Map<scalar> globalVI;
+    requestGlobalStencilData(VI, globalVI);
+
+    forAll(stencils, localCellI)
+    {
+        const labelList& curStencil = stencils[localCellI];
+        const label Nn = curStencil.size();
+
+        // Prepare right-hand side vector (y)
+        Eigen::VectorXd y(Nn);
+
+        for (label cI = 0; cI < Nn; cI++)
+        {
+            const label globalCellID = curStencil[cI];
+
+            if (globalCells_.isLocal(globalCellID))
+            {
+                const label localCellID =
+                    globalCells_.toLocal(globalCellID);
+
+                y[cI] = VI[localCellID];
+            }
+            else
+            {
+                y[cI] = globalVI[globalCellID];
+            }
+        }
+
+        // Compute y_hat = W^{1/2} * y
+        const Eigen::VectorXd yhat =
+            sqrtW[localCellI].diagonal().array() * y.array();
+
+        // Compute Q^T W y
+        const Eigen::VectorXd QTWy =
+            Qhat[localCellI].transpose() * yhat;
+
+        // Solve for A
+        const Eigen::VectorXd z =
+            cholesky[localCellI].matrixL().solve(QTWy);
+        const Eigen::VectorXd A =
+            cholesky[localCellI].matrixU().solve(z);
+
+        // Extract gradient
+        gradV[localCellI].x() = A[1];
+        gradV[localCellI].y() = A[2];
+        gradV[localCellI].z() = A[3];
+    }
+
+    gradV.correctBoundaryConditions();
+
+    if (debug)
+    {
+        InfoInFunction
+            << "end" << endl;
+    }
+
+    return tgradV;
+}
+
+
 
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //

@@ -432,6 +432,33 @@ public:
             //- Calculate the gradient of a volVectorField using Cholesky
             //  decomposition using the global cell stencils
             tmp<volTensorField> gradGlobalCholesky(const volVectorField& D) const;
+        
+        // Edit Pablo C
+
+            //- Calculate the gradient of a volScalarField
+            tmp<volVectorField> grad(const volScalarField& V) const;
+
+            //- Calculate the face Gauss points gradient of a volScalarField
+            autoPtr<List<List<vector>>> gradScalarQuad
+            (
+                const volScalarField& V
+            ) const;
+
+            //- Calculate the gradient of a volScalarField using QR
+            //  decomposition
+            tmp<volVectorField> gradQR(const volScalarField& V) const;
+
+            //- Calculate the gradient of a volScalarField using QR
+            //  decomposition using the global cell stencils
+            tmp<volVectorField> gradGlobalQR(const volScalarField& V) const;
+
+            //- Calculate the gradient of a volScalarField using Cholesky
+            //  decomposition
+            tmp<volVectorField> gradCholesky(const volScalarField& V) const;
+
+            //- Calculate the gradient of a volScalarField using Cholesky
+            //  decomposition using the global cell stencils
+            tmp<volVectorField> gradGlobalCholesky(const volScalarField& V) const;
 };
 
 

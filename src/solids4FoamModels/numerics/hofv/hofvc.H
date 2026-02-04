@@ -92,6 +92,13 @@ namespace hofvc
 	const LRE& LREInterp
     );
 
+    tmp<surfaceScalarField> surfaceIntegrate
+    (
+        const List<List<vector>>& gradScalarQuad,
+        const CompactListList<scalar>& quadW,
+        const fvMesh& mesh
+    );
+
 } // End namespace hofvc
 
 } // End namespace Foam

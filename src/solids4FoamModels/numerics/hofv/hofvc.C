@@ -457,6 +457,74 @@ tmp<volVectorField> hofvc::d2dt2
     return tvf;
 }
 
+tmp<surfaceScalarField> hofvc::surfaceIntegrate
+(
+    const List<List<vector>>& gradScalarQuad,
+    const CompactListList<scalar>& quadW,
+    const fvMesh& mesh
+)
+{
+    tmp<surfaceScalarField> tsf
+    (
+        new surfaceScalarField
+        (
+            IOobject
+            (
+                "surfaceIntegrate(gradScalar)",
+                mesh.time().timeName(),
+                mesh,
+                IOobject::NO_READ,
+                IOobject::NO_WRITE
+            ),
+            mesh,
+            dimensionedScalar("0", dimless, 0.0)
+        )
+    );
+
+    surfaceScalarField& sf = tsf.ref();
+
+    const vectorField normal(mesh.faceAreas()/mag(mesh.faceAreas()));
+
+    // Internal faces
+    forAll(sf, faceI)
+    {
+        const List<vector>& faceQuadGrad = gradScalarQuad[faceI];
+        const vector& faceNormal = normal[faceI];
+
+        forAll(faceQuadGrad, pI)
+        {
+            sf[faceI] +=
+                (faceNormal & faceQuadGrad[pI]) * quadW[faceI][pI];
+        }
+    }
+
+    // Boundary faces
+    forAll(sf.boundaryField(), patchI)
+    {
+        scalarField& sfPatch = sf.boundaryFieldRef()[patchI];
+
+        forAll(sfPatch, faceI)
+        {
+            const label globalFaceID =
+                mesh.boundaryMesh()[patchI].start() + faceI;
+
+            const List<vector>& faceQuadGrad =
+                gradScalarQuad[globalFaceID];
+
+            const vector& faceNormal = normal[globalFaceID];
+
+            forAll(faceQuadGrad, pI)
+            {
+                sfPatch[faceI] +=
+                    (faceNormal & faceQuadGrad[pI]) * quadW[globalFaceID][pI];
+            }
+        }
+    }
+
+    return tsf;
+}
+
+
 // ************************************************************************* //
 
 #endif // #ifdef USE_PETSC
