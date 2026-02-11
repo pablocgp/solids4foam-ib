@@ -4320,7 +4320,7 @@ tmp<volVectorField> LRE::grad(const volScalarField& V) const
     }
 }
 
-autoPtr<List<List<vector>>> LRE::gradScalarQuad
+autoPtr<List<List<vector>>> LRE::gradScalarFaceQuad
 (
     const volScalarField& V
 ) const
@@ -4367,9 +4367,8 @@ autoPtr<List<List<vector>>> LRE::gradScalarQuad
     forAll(mesh.owner(), faceI)
     {
         const labelList& curStencil = stencils[faceI];
-        const List<point>& fGP = faceQP[faceI];
 
-        forAll(fGP, pointI)
+        forAll(faceQP[faceI], pointI)
         {
             forAll(curStencil, cI)
             {
@@ -4419,10 +4418,9 @@ autoPtr<List<List<vector>>> LRE::gradScalarQuad
                     faceI + V.boundaryField()[patchI].patch().start();
 
                 const labelList& curStencil = stencils[globalFaceID];
-                const List<point>& fGP = faceQP[globalFaceID];
                 const label stencilSize = curStencil.size();
 
-                forAll(fGP, pointI)
+                forAll(faceQP[globalFaceID], pointI)
                 {
                     forAll(curStencil, cI)
                     {
@@ -4483,9 +4481,8 @@ autoPtr<List<List<vector>>> LRE::gradScalarQuad
                     faceI + V.boundaryField()[patchI].patch().start();
 
                 const labelList& curStencil = stencils[globalFaceID];
-                const List<point>& fGP = faceQP[globalFaceID];
 
-                forAll(fGP, pointI)
+                forAll(faceQP[globalFaceID], pointI)
                 {
                     forAll(curStencil, cI)
                     {
@@ -4530,7 +4527,6 @@ autoPtr<List<List<vector>>> LRE::gradScalarQuad
                     faceI + V.boundaryField()[patchI].patch().start();
 
                 const labelList& curStencil = stencils[globalFaceID];
-                const List<point>& fGP = faceQP[globalFaceID];
 
                 // Owner cell is always stencil[0] in LRE
                 const label ownerGlobal = curStencil[0];
@@ -4545,7 +4541,7 @@ autoPtr<List<List<vector>>> LRE::gradScalarQuad
                     ownerValue = globalV[ownerGlobal];
                 }
 
-                forAll(fGP, pointI)
+                forAll(faceQP[globalFaceID], pointI)
                 {
                     // interior contributions
                     forAll(curStencil, cI)
@@ -4971,6 +4967,129 @@ tmp<volVectorField> LRE::gradGlobalCholesky(const volScalarField& V) const
 
     return tgradV;
 }
+
+// edit Pablo C
+
+// tmp<surfaceVectorField> LRE::surfaceIntegrateVector
+// (
+//     const List<List<vector>>& quadVector,
+//     const CompactListList<scalar>& quadW,
+//     const fvMesh& mesh
+// )
+// {
+//     tmp<surfaceVectorField> tsf
+//     (
+//         new surfaceVectorField
+//         (
+//             IOobject
+//             (
+//                 "surfaceIntegrate(vector)",
+//                 mesh.time().timeName(),
+//                 mesh,
+//                 IOobject::NO_READ,
+//                 IOobject::NO_WRITE
+//             ),
+//             mesh,
+//             dimensionedVector("0", dimMass*dimArea*dimArea/(pow3(dimTime)*dimCurrent*dimLength), vector::zero)
+//         )
+//     );
+
+//     surfaceVectorField& tf = tsf.ref();
+
+//     // Internal faces
+//     forAll(tf, faceI)
+//     {
+//         const List<vector>& faceQuadVector = quadVector[faceI];
+
+//         forAll(faceQuadVector, pI)
+//         {
+//             tf[faceI] += faceQuadVector[pI] * quadW[faceI][pI];
+//         }
+//     }
+
+//     // Boundary faces
+//     forAll(tf.boundaryField(), patchI)
+//     {
+//         vectorField& tfPatch = tf.boundaryFieldRef()[patchI];
+
+//         forAll(tfPatch, faceI)
+//         {
+//             const label globalFaceID =
+//                 mesh.boundaryMesh()[patchI].start() + faceI;
+
+//             const List<vector>& faceQuadVector =
+//                 quadVector[globalFaceID];
+
+//             forAll(faceQuadVector, pI)
+//             {
+//                 tfPatch[faceI] +=
+//                     faceQuadVector[pI] * quadW[globalFaceID][pI];
+//             }
+//         }
+//     }
+
+//     return tsf;
+// }
+
+surfaceVectorField LRE::surfaceIntegrateVector
+(
+    const List<List<vector>>& quadVector,
+    const CompactListList<scalar>& quadW,
+    const fvMesh& mesh,
+    const volTensorField& conductivity
+)
+{
+    surfaceVectorField tf
+    (
+        IOobject
+        (
+            "surfaceIntegrate(vector)",
+            mesh.time().timeName(),
+            mesh,
+            IOobject::NO_READ,
+            IOobject::NO_WRITE
+        ),
+        mesh,
+        dimensionedVector(
+            "0",
+            conductivity.dimensions()*dimMass*dimArea*dimArea/(pow3(dimTime)*dimCurrent*dimLength),
+            vector::zero
+        )
+    );
+
+    // Internal faces
+    forAll(tf, faceI)
+    {
+        const List<vector>& faceQuadVector = quadVector[faceI];
+        const label ownerCell = mesh.owner()[faceI];
+
+        forAll(faceQuadVector, pI)
+        {
+            tf[faceI] += (conductivity[ownerCell] & faceQuadVector[pI]) * quadW[faceI][pI];
+        }
+    }
+
+    // Boundary faces
+    forAll(tf.boundaryField(), patchI)
+    {
+        vectorField& tfPatch = tf.boundaryFieldRef()[patchI];
+
+        forAll(tfPatch, faceI)
+        {
+            const label globalFaceID = mesh.boundaryMesh()[patchI].start() + faceI;
+            const label ownerCell = mesh.owner()[globalFaceID];
+            const List<vector>& faceQuadVector = quadVector[globalFaceID];
+
+            forAll(faceQuadVector, pI)
+            {
+                tfPatch[faceI] += (conductivity[ownerCell] & faceQuadVector[pI]) * quadW[globalFaceID][pI];
+            }
+        }
+    }
+
+    return tf; // Devuelve directamente el surfaceVectorField
+}
+
 
 
 

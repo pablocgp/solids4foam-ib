@@ -439,7 +439,7 @@ public:
             tmp<volVectorField> grad(const volScalarField& V) const;
 
             //- Calculate the face Gauss points gradient of a volScalarField
-            autoPtr<List<List<vector>>> gradScalarQuad
+            autoPtr<List<List<vector>>> gradScalarFaceQuad
             (
                 const volScalarField& V
             ) const;
@@ -459,6 +459,14 @@ public:
             //- Calculate the gradient of a volScalarField using Cholesky
             //  decomposition using the global cell stencils
             tmp<volVectorField> gradGlobalCholesky(const volScalarField& V) const;
+
+            surfaceVectorField surfaceIntegrateVector
+            (
+                const List<List<vector>>& quadVector,
+                const CompactListList<scalar>& quadW,
+                const fvMesh& mesh,
+                const volTensorField& conductivity
+            );
 };
 
 
