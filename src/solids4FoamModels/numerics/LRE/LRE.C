@@ -1888,23 +1888,42 @@ void LRE::calcGlobalQRFaceGPCoeffs() const
             ghostPoint = includePatchInStencils_[patchID];
         }
 
-        // We need to reflect complete stencil if face is on symmetry plane
+        // We need to reflect the complete stencil if the face is on a
+        // symmetry plane or on a user-declared "mirror" patch (used by
+        // scalar fields with zeroGradient BCs to recover full high-order
+        // convergence at the boundary). Both cases generate the same
+        // mirror-ghost stencil layout: the ghost cells share the position
+        // reflected across the face plane, and their scalar/vector value
+        // is reused from the corresponding real cell (with the appropriate
+        // reflection applied at evaluation time for vector fields — for
+        // scalar fields the value is invariant).
         bool symmetryFace = false;
         if (!mesh.isInternalFace(faceI))
         {
             const label patchID = mesh.boundaryMesh().whichPatch(faceI);
-            if
-            (
-                isA<symmetryPolyPatch>(mesh.boundaryMesh()[patchID])
-             || isA<symmetryPlanePolyPatch>(mesh.boundaryMesh()[patchID])
-            )
+            const polyPatch& pp = mesh.boundaryMesh()[patchID];
+            const bool isSymPatch =
+                isA<symmetryPolyPatch>(pp)
+             || isA<symmetryPlanePolyPatch>(pp);
+            const bool isMirrorPatch = mirrorPatchInStencils_[patchID];
+
+            if (isSymPatch || isMirrorPatch)
             {
                 symmetryFace = true;
                 if (ghostPoint)
                 {
                     FatalErrorInFunction
-                        << "Face " << faceI << " is on symmetry plane but it is"
-                        << " set to fix value" << exit(FatalError);
+                        << "Face " << faceI << " is on a "
+                        << (isSymPatch ? "symmetry" : "mirror")
+                        << " patch but the same patch is also flagged"
+                        << " for ghost-point insertion (fixed value).";
+                    if (isMirrorPatch)
+                    {
+                        FatalError
+                            << " Remove the patch from either"
+                            << " includePatchInStencils or mirrorPatches.";
+                    }
+                    FatalError << exit(FatalError);
                 }
             }
         }
@@ -2965,7 +2984,135 @@ void LRE::calcCellQuadPointsAndWeights2D() const
             << "Pointers already set!" << abort(FatalError);
     }
 
-    FatalErrorInFunction << "Not implemented!" << abort(FatalError);
+    // FatalErrorInFunction << "Not implemented!" << abort(FatalError);
+
+    const fvMesh& mesh = mesh_;
+    const List<cell>& cells = mesh.cells();
+    const faceList& faces = mesh.faces();
+    const pointField& pts = mesh.points();
+
+    const scalar zCentre = boundBox(mesh.points()).centre().z();
+
+    // Project mesh points to the 2D mid-plane. The face labels remain valid.
+    pointField projectedPts(pts);
+    forAll(projectedPts, pointI)
+    {
+        projectedPts[pointI].z() = zCentre;
+    }
+
+    // Store one representative empty face for each cell. In a valid 2-D
+    // OpenFOAM mesh, each cell has two empty faces; we only integrate one.
+    labelList cellEmptyFace(mesh.nCells(), -1);
+
+    labelList nQpPerCell(mesh.nCells(), 0);
+
+    forAll(cells, cellI)
+    {
+        const cell& c = cells[cellI];
+
+        forAll(c, fI)
+        {
+            const label faceI = c[fI];
+
+            if (faceI < mesh.nInternalFaces())
+            {
+                continue;
+            }
+
+            const label patchI = mesh.boundaryMesh().whichPatch(faceI);
+            const polyPatch& pp = mesh.boundaryMesh()[patchI];
+
+            if (pp.type() == emptyPolyPatch::typeName)
+            {
+                cellEmptyFace[cellI] = faceI;
+                break;
+            }
+        }
+
+        if (cellEmptyFace[cellI] == -1)
+        {
+            FatalErrorInFunction
+                << "Could not find an empty face for cell " << cellI << nl
+                << "A 2-D LRE cell quadrature requires a mesh with empty "
+                << "front/back patches."
+                << abort(FatalError);
+        }
+
+        const face& f = faces[cellEmptyFace[cellI]];
+        const label nTri = f.nTriangles();
+
+        nQpPerCell[cellI] = nTri*triQuadrature::nPoints(N_);
+    }
+
+    cellQuadPointsPtr_.set(new CompactListList<point>(nQpPerCell));
+    cellQuadWeightPtr_.set(new CompactListList<scalar>(nQpPerCell));
+
+    CompactListList<point>& cellQuadP = *cellQuadPointsPtr_;
+    CompactListList<scalar>& cellQuadW = *cellQuadWeightPtr_;
+
+    forAll(cells, cellI)
+    {
+        const label faceI = cellEmptyFace[cellI];
+        const face& f = faces[faceI];
+
+        const label nTri = f.nTriangles();
+
+        faceList triFaces(nTri);
+        label t2 = 0;
+        const label t1 = f.triangles(projectedPts, t2, triFaces);
+
+        if (nTri != t1 || nTri != t2)
+        {
+            FatalErrorInFunction
+                << "Face triangulation mismatch on 2-D cell " << cellI
+                << exit(FatalError);
+        }
+
+        // Compute area of the 2-D cell polygon from its triangle decomposition.
+        scalar cellArea = 0.0;
+        List<triPoints> cellTris(nTri);
+
+        forAll(triFaces, triI)
+        {
+            const face& triF = triFaces[triI];
+
+            triPoints tri
+            (
+                projectedPts[triF[0]],
+                projectedPts[triF[1]],
+                projectedPts[triF[2]]
+            );
+
+            cellTris[triI] = tri;
+            cellArea += mag(triPointRef(tri).mag());
+        }
+
+        if (cellArea < VSMALL)
+        {
+            FatalErrorInFunction
+                << "Zero/negative projected area for 2-D cell " << cellI
+                << abort(FatalError);
+        }
+
+        forAll(cellTris, triI)
+        {
+            const triPoints& tri = cellTris[triI];
+            const scalar triArea = mag(triPointRef(tri).mag());
+            const scalar scaleW = triArea/cellArea;
+
+            const triQuadrature tq(tri, N_);
+            const List<point>& triQP = tq.points();
+            const List<scalar>& triQW = tq.weights();
+
+            forAll(triQP, qpI)
+            {
+                const label pos = triI*tq.nPoints() + qpI;
+
+                cellQuadP[cellI][pos] = triQP[qpI];
+                cellQuadW[cellI][pos] = scaleW*triQW[qpI];
+            }
+        }
+    }
 
     if (debug)
     {
@@ -3390,6 +3537,38 @@ void LRE::makeFaceConditionNumber() const
 
 // * * * * * * * * * * * * * * * * Constructors  * * * * * * * * * * * * * * //
 
+Foam::boolList LRE::lookupMirrorPatchInStencils
+(
+    const fvMesh& mesh,
+    const dictionary& dict
+)
+{
+    boolList result(mesh.boundaryMesh().size(), false);
+
+    // The dictionary entry is optional; when absent, no patch is mirrored.
+    if (!dict.found("mirrorPatches"))
+    {
+        return result;
+    }
+
+    const wordList names(dict.lookup("mirrorPatches"));
+    forAll(names, i)
+    {
+        const label patchID = mesh.boundaryMesh().findPatchID(names[i]);
+        if (patchID < 0)
+        {
+            FatalErrorInFunction
+                << "Patch '" << names[i] << "' listed in LRE entry"
+                << " 'mirrorPatches' was not found in the mesh."
+                << exit(FatalError);
+        }
+        result[patchID] = true;
+    }
+
+    return result;
+}
+
+
 LRE::LRE
 (
     const fvMesh& mesh,
@@ -3399,6 +3578,7 @@ LRE::LRE
 :
     mesh_(mesh),
     includePatchInStencils_(includePatchInStencils),
+    mirrorPatchInStencils_(lookupMirrorPatchInStencils(mesh, dict)),
     N_(readInt(dict.lookup("N"))),
     nLayers_(dict.getOrDefault<int>("nLayers", 3)),
     Nn_(readInt(dict.lookup("Nn"))),
@@ -3434,6 +3614,24 @@ LRE::LRE
             FatalErrorInFunction
                 << "useQRDecomposition must be 'on' when "
                 << "`calcConditionNumber` is 'on'" << exit(FatalError);
+        }
+    }
+
+    // A patch must not simultaneously be a Dirichlet "include with ghost"
+    // patch AND a mirror (Neumann/zeroGradient-style) patch; the two
+    // treatments build different stencil layouts.
+    forAll(mirrorPatchInStencils_, patchID)
+    {
+        if (mirrorPatchInStencils_[patchID] && includePatchInStencils_[patchID])
+        {
+            FatalErrorInFunction
+                << "Patch '"
+                << mesh.boundaryMesh()[patchID].name()
+                << "' is listed in both includePatchInStencils (ghost"
+                << " point with prescribed value) and mirrorPatches"
+                << " (symmetry-style mirror stencil). Pick exactly one"
+                << " treatment per patch."
+                << exit(FatalError);
         }
     }
 }
@@ -4408,8 +4606,15 @@ autoPtr<List<List<vector>>> LRE::gradScalarFaceQuad
         (
             pp.type() == symmetryPolyPatch::typeName
          || pp.type() == symmetryPlanePolyPatch::typeName
+         || mirrorPatchInStencils_[patchI]
         )
         {
+            // Geometric symmetry plane OR user-declared mirror patch (the
+            // latter is the high-order treatment for zeroGradient on a
+            // scalar field: calcGlobalQRFaceGPCoeffs builds a doubled
+            // stencil with reflected ghost positions, and the scalar value
+            // is invariant under reflection, so we re-use VVal for the
+            // mirrored half of the coefficient array).
             const vectorField pNormal(mesh.boundary()[patchI].nf());
 
             forAll(mesh.boundaryMesh()[patchI], faceI)
@@ -4452,74 +4657,32 @@ autoPtr<List<List<vector>>> LRE::gradScalarFaceQuad
             }
         }
         else if
-        (   
+        (
             isA<fixedVoltageFvPatchScalarField>(V.boundaryField()[patchI])
+        || isA<fixedValueFvPatchScalarField>(V.boundaryField()[patchI])
         )
         {
             if (!includePatchInStencils_[patchI])
             {
                 FatalErrorInFunction
-                    << "fixedValue should have ghost points"
+                    << "fixedValue/fixedVoltage boundary should have ghost points"
                     << exit(FatalError);
             }
 
-            const fixedVoltageFvPatchScalarField& patchField =
-                refCast<const fixedVoltageFvPatchScalarField>
-                (
-                    V.boundaryField()[patchI]
-                );
+            const bool isFixedVoltage =
+                isA<fixedVoltageFvPatchScalarField>(V.boundaryField()[patchI]);
 
-            autoPtr<CompactListList<scalar>> patchQuadratureValues =
-                patchField.evaluateQuadrature(faceQP);
-
-            const CompactListList<scalar>& quadVals =
-                patchQuadratureValues();
-
-            forAll(mesh.boundaryMesh()[patchI], faceI)
+            autoPtr<CompactListList<scalar>> patchQuadratureValues;
+            if (isFixedVoltage)
             {
-                const label globalFaceID =
-                    faceI + V.boundaryField()[patchI].patch().start();
+                const fixedVoltageFvPatchScalarField& patchField =
+                    refCast<const fixedVoltageFvPatchScalarField>
+                    (
+                        V.boundaryField()[patchI]
+                    );
 
-                const labelList& curStencil = stencils[globalFaceID];
-
-                forAll(faceQP[globalFaceID], pointI)
-                {
-                    forAll(curStencil, cI)
-                    {
-                        const label neiGlobalCellI = curStencil[cI];
-
-                        if (globalCells_.isLocal(neiGlobalCellI))
-                        {
-                            gradVGP[globalFaceID][pointI] +=
-                                pointQRGradCoeffs
-                                    [globalFaceID][pointI][cI]
-                              * VI[globalCells_.toLocal(neiGlobalCellI)];
-                        }
-                        else
-                        {
-                            gradVGP[globalFaceID][pointI] +=
-                                pointQRGradCoeffs
-                                    [globalFaceID][pointI][cI]
-                              * globalV[neiGlobalCellI];
-                        }
-                    }
-
-                    // ghost point contribution
-                    const label ghostID = curStencil.size();
-                    gradVGP[globalFaceID][pointI] +=
-                        pointQRGradCoeffs
-                            [globalFaceID][pointI][ghostID]
-                      * quadVals[faceI][pointI];
-                }
+                patchQuadratureValues = patchField.evaluateQuadrature(faceQP);
             }
-        }
-        else if
-        (
-            V.boundaryField()[patchI].type() == "zeroGradient"
-            // isA<zeroGradientFvPatchScalarField>(V.boundaryField()[patchI])
-        )
-        {
-            // zeroGradient: NO ghost points
 
             forAll(mesh.boundaryMesh()[patchI], faceI)
             {
@@ -4528,22 +4691,8 @@ autoPtr<List<List<vector>>> LRE::gradScalarFaceQuad
 
                 const labelList& curStencil = stencils[globalFaceID];
 
-                // Owner cell is always stencil[0] in LRE
-                const label ownerGlobal = curStencil[0];
-
-                scalar ownerValue;
-                if (globalCells_.isLocal(ownerGlobal))
-                {
-                    ownerValue = VI[globalCells_.toLocal(ownerGlobal)];
-                }
-                else
-                {
-                    ownerValue = globalV[ownerGlobal];
-                }
-
                 forAll(faceQP[globalFaceID], pointI)
                 {
-                    // interior contributions
                     forAll(curStencil, cI)
                     {
                         const label neiGlobalCellI = curStencil[cI];
@@ -4551,25 +4700,160 @@ autoPtr<List<List<vector>>> LRE::gradScalarFaceQuad
                         if (globalCells_.isLocal(neiGlobalCellI))
                         {
                             gradVGP[globalFaceID][pointI] +=
-                                pointQRGradCoeffs
-                                    [globalFaceID][pointI][cI]
+                                pointQRGradCoeffs[globalFaceID][pointI][cI]
                             * VI[globalCells_.toLocal(neiGlobalCellI)];
                         }
                         else
                         {
                             gradVGP[globalFaceID][pointI] +=
-                                pointQRGradCoeffs
-                                    [globalFaceID][pointI][cI]
+                                pointQRGradCoeffs[globalFaceID][pointI][cI]
                             * globalV[neiGlobalCellI];
                         }
                     }
 
-                    // ghost contribution: V_ghost = V_owner
+                    scalar bcVal = 0.0;
+
+                    if (isFixedVoltage)
+                    {
+                        bcVal = patchQuadratureValues()[faceI][pointI];
+                    }
+                    else
+                    {
+                        // fixedValue: the prescribed value is assumed to be
+                        // constant over the face (one value per face). This
+                        // is sufficient for boundary data that is piecewise
+                        // constant or varies slowly relative to the face
+                        // size, but for true high-order convergence with
+                        // smoothly varying Dirichlet data prefer
+                        // fixedVoltageFvPatchScalarField, which exposes an
+                        // evaluateQuadrature() method that returns the
+                        // boundary value at each face Gauss point.
+                        bcVal = V.boundaryField()[patchI][faceI];
+                    }
+
                     const label ghostID = curStencil.size();
                     gradVGP[globalFaceID][pointI] +=
-                        pointQRGradCoeffs
-                            [globalFaceID][pointI][ghostID]
-                    * ownerValue;
+                        pointQRGradCoeffs[globalFaceID][pointI][ghostID]
+                    * bcVal;
+                }
+            }
+        }
+        // else if
+        // (
+        //     V.boundaryField()[patchI].type() == "zeroGradient"
+        //     // isA<zeroGradientFvPatchScalarField>(V.boundaryField()[patchI])
+        // )
+        // {
+        //     // zeroGradient: NO ghost points
+
+        //     forAll(mesh.boundaryMesh()[patchI], faceI)
+        //     {
+        //         const label globalFaceID =
+        //             faceI + V.boundaryField()[patchI].patch().start();
+
+        //         const labelList& curStencil = stencils[globalFaceID];
+
+        //         // Owner cell is always stencil[0] in LRE
+        //         const label ownerGlobal = curStencil[0];
+
+        //         scalar ownerValue;
+        //         if (globalCells_.isLocal(ownerGlobal))
+        //         {
+        //             ownerValue = VI[globalCells_.toLocal(ownerGlobal)];
+        //         }
+        //         else
+        //         {
+        //             ownerValue = globalV[ownerGlobal];
+        //         }
+
+        //         forAll(faceQP[globalFaceID], pointI)
+        //         {
+        //             // interior contributions
+        //             forAll(curStencil, cI)
+        //             {
+        //                 const label neiGlobalCellI = curStencil[cI];
+
+        //                 if (globalCells_.isLocal(neiGlobalCellI))
+        //                 {
+        //                     gradVGP[globalFaceID][pointI] +=
+        //                         pointQRGradCoeffs
+        //                             [globalFaceID][pointI][cI]
+        //                     * VI[globalCells_.toLocal(neiGlobalCellI)];
+        //                 }
+        //                 else
+        //                 {
+        //                     gradVGP[globalFaceID][pointI] +=
+        //                         pointQRGradCoeffs
+        //                             [globalFaceID][pointI][cI]
+        //                     * globalV[neiGlobalCellI];
+        //                 }
+        //             }
+
+        //             // ghost contribution: V_ghost = V_owner
+        //             const label ghostID = curStencil.size();
+        //             gradVGP[globalFaceID][pointI] +=
+        //                 pointQRGradCoeffs
+        //                     [globalFaceID][pointI][ghostID]
+        //             * ownerValue;
+        //         }
+        //     }
+        // }
+        else if (V.boundaryField()[patchI].type() == "zeroGradient")
+        {
+            // zeroGradient (homogeneous Neumann) handling.
+            //
+            // The pre-computed pointQRGradCoeffs at this face have been built
+            // from an interior-only stencil (because includePatchInStencils_
+            // is false for zeroGradient patches). We therefore obtain the
+            // gradient at the Gauss point by a one-sided high-order
+            // reconstruction from the interior, and then enforce the BC by
+            // projecting out the normal component.
+            //
+            // Accuracy note: provided the underlying solution V satisfies
+            // dV/dn = 0 at the boundary (which is the only physically
+            // consistent case), the tangential component is O(h^p) accurate
+            // and the projection of the (already small) normal component
+            // does not degrade the overall order. If you need higher-order
+            // convergence even when the analytical solution does *not*
+            // satisfy dV/dn = 0 at the boundary, calcGlobalQRFaceGPCoeffs
+            // would need to build a mirror-ghost stencil here (analogous
+            // to the symmetry treatment); this is currently not implemented.
+            forAll(mesh.boundaryMesh()[patchI], faceI)
+            {
+                const label globalFaceID =
+                    faceI + V.boundaryField()[patchI].patch().start();
+                const labelList& curStencil = stencils[globalFaceID];
+
+                const vector n =
+                    mesh.Sf()[globalFaceID]
+                   /(mag(mesh.Sf()[globalFaceID]) + VSMALL);
+
+                forAll(faceQP[globalFaceID], pointI)
+                {
+                    vector g = vector::zero;
+
+                    forAll(curStencil, cI)
+                    {
+                        const label neiGlobalCellI = curStencil[cI];
+
+                        scalar VVal;
+                        if (globalCells_.isLocal(neiGlobalCellI))
+                        {
+                            VVal = VI[globalCells_.toLocal(neiGlobalCellI)];
+                        }
+                        else
+                        {
+                            VVal = globalV[neiGlobalCellI];
+                        }
+
+                        g +=
+                            pointQRGradCoeffs[globalFaceID][pointI][cI]*VVal;
+                    }
+
+                    // Enforce dV/dn = 0 by projecting out the normal component
+                    g -= (g & n)*n;
+
+                    gradVGP[globalFaceID][pointI] = g;
                 }
             }
         }
@@ -5036,9 +5320,20 @@ surfaceVectorField LRE::surfaceIntegrateVector
     const List<List<vector>>& quadVector,
     const CompactListList<scalar>& quadW,
     const fvMesh& mesh,
-    const volTensorField& conductivity
+    const surfaceTensorField& Cf
 )
 {
+    // The conductivity must be supplied already interpolated onto the faces
+    // (typically via fvc::interpolate(C) or a higher-order projection).
+    // Evaluating C at the owner cell — as the previous version did — is only
+    // O(h) accurate and breaks high-order convergence on meshes with spatially
+    // varying conductivity.
+
+    // Dimensions are derived from inputs. quadW is already a dimensionless
+    // weight times an area (see calcFaceQuadPointsAndWeights{2,3}D), so the
+    // result's dimensions are Cf.dimensions() * quadVector.dimensions() *
+    // dimArea. Since quadVector is a raw List<List<vector>> (no dimensions),
+    // we set the dimensions explicitly from Cf and area.
     surfaceVectorField tf
     (
         IOobject
@@ -5050,47 +5345,312 @@ surfaceVectorField LRE::surfaceIntegrateVector
             IOobject::NO_WRITE
         ),
         mesh,
-        dimensionedVector(
+        dimensionedVector
+        (
             "0",
-            conductivity.dimensions()*dimMass*dimArea*dimArea/(pow3(dimTime)*dimCurrent*dimLength),
+            Cf.dimensions()*dimArea/dimLength,
             vector::zero
         )
     );
 
-    // Internal faces
+    // Internal faces — use the face-interpolated conductivity
     forAll(tf, faceI)
     {
         const List<vector>& faceQuadVector = quadVector[faceI];
-        const label ownerCell = mesh.owner()[faceI];
 
         forAll(faceQuadVector, pI)
         {
-            tf[faceI] += (conductivity[ownerCell] & faceQuadVector[pI]) * quadW[faceI][pI];
+            tf[faceI] +=
+                (Cf[faceI] & faceQuadVector[pI]) * quadW[faceI][pI];
         }
     }
 
-    // Boundary faces
+    // Boundary faces — use Cf.boundaryField()[patchI][faceI] (the patch
+    // value of the face-interpolated conductivity)
     forAll(tf.boundaryField(), patchI)
     {
         vectorField& tfPatch = tf.boundaryFieldRef()[patchI];
+        const tensorField& CfPatch = Cf.boundaryField()[patchI];
 
         forAll(tfPatch, faceI)
         {
-            const label globalFaceID = mesh.boundaryMesh()[patchI].start() + faceI;
-            const label ownerCell = mesh.owner()[globalFaceID];
+            const label globalFaceID =
+                mesh.boundaryMesh()[patchI].start() + faceI;
             const List<vector>& faceQuadVector = quadVector[globalFaceID];
 
             forAll(faceQuadVector, pI)
             {
-                tfPatch[faceI] += (conductivity[ownerCell] & faceQuadVector[pI]) * quadW[globalFaceID][pI];
+                tfPatch[faceI] +=
+                    (CfPatch[faceI] & faceQuadVector[pI])
+                  * quadW[globalFaceID][pI];
             }
         }
     }
 
-    return tf; // Devuelve directamente el surfaceVectorField
+    return tf;
 }
 
 
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+//          High-order monodomain-style assembly for volScalarField
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+tmp<scalarField> LRE::assembleLumpedMassMatrix
+(
+    const volScalarField& rhoCp
+) const
+{
+    if (debug)
+    {
+        InfoInFunction << "start" << endl;
+    }
+
+    const fvMesh& mesh = mesh_;
+    const scalarField& Vc = mesh.V().field();
+
+    tmp<scalarField> tmpM
+    (
+        new scalarField(mesh.nCells(), 0.0)
+    );
+    scalarField& M = tmpM.ref();
+
+    const scalarField& rhoCpI = rhoCp;
+    forAll(M, cellI)
+    {
+        M[cellI] = rhoCpI[cellI]*Vc[cellI];
+    }
+
+    if (debug)
+    {
+        InfoInFunction << "end" << endl;
+    }
+
+    return tmpM;
+}
+
+
+void LRE::assembleStiffnessMatrixCoeffs
+(
+    const volScalarField& V,
+    const surfaceTensorField& Cf,
+    List<List<label>>& rowGlobalCols,
+    List<List<scalar>>& rowValues,
+    scalarField& rhs
+) const
+{
+    if (debug)
+    {
+        InfoInFunction << "start" << endl;
+    }
+
+    const fvMesh& mesh = mesh_;
+    const label nLocalCells = mesh.nCells();
+
+    // Reset outputs
+    rowGlobalCols.setSize(nLocalCells);
+    rowValues.setSize(nLocalCells);
+    rhs.setSize(nLocalCells);
+    rhs = 0.0;
+
+    // Use Map<scalar> per row to accumulate sparse entries keyed by
+    // global cell index. This handles the multi-face accumulation
+    // naturally and is converted to flat arrays at the end.
+    List<Map<scalar>> sparseRows(nLocalCells);
+
+    // Face Gauss data
+    const CompactListList<point>& faceQP = faceQuadPoints();
+    const CompactListList<scalar>& faceQW = faceQuadWeight();
+    const List<labelList>& faceStencils = globalFaceStencils();
+    const List<CompactListList<vector>>& faceGradCoeffs =
+        QRGradFaceGPCoeffs();
+    const surfaceVectorField& Sf = mesh.Sf();
+
+    // ============================================================
+    //   Interior faces
+    // ============================================================
+    forAll(mesh.owner(), faceI)
+    {
+        const label P = mesh.owner()[faceI];
+        const label N = mesh.neighbour()[faceI];
+        const labelList& stencil = faceStencils[faceI];
+        const tensor Cface = Cf[faceI];
+        const vector Sface = Sf[faceI];
+
+        forAll(stencil, m)
+        {
+            // Coefficient of stencil[m] contributing to the boundary
+            // integral over this face (assembled per Gauss point and
+            // then weighted by the face Jacobian via Sf · ...).
+            // Note: faceQW is normalised to 1 over the face, so the
+            // area factor is provided by |Sf| inside the dot product.
+            scalar flux_m = 0.0;
+            forAll(faceQP[faceI], qpI)
+            {
+                const vector& gc = faceGradCoeffs[faceI][qpI][m];
+                flux_m += faceQW[faceI][qpI]*(Sface & (Cface & gc));
+            }
+
+            const label globalCol = stencil[m];
+
+            // Row P: +flux_m (outward normal from P is +Sf)
+            sparseRows[P](globalCol) += flux_m;
+            // Row N: -flux_m (outward normal from N is -Sf)
+            sparseRows[N](globalCol) -= flux_m;
+        }
+    }
+
+    // ============================================================
+    //   Boundary faces
+    // ============================================================
+    forAll(V.boundaryField(), patchI)
+    {
+        const polyPatch& pp = mesh.boundaryMesh()[patchI];
+
+        if (isA<emptyPolyPatch>(pp))
+        {
+            continue;
+        }
+
+        const fvPatchScalarField& Vp = V.boundaryField()[patchI];
+
+        // zeroGradient — zero flux through the boundary, no
+        // contribution to K nor to rhs.
+        if (Vp.type() == "zeroGradient")
+        {
+            continue;
+        }
+
+        // Symmetry/processor are not supported in this assembly path
+        // (a scalar electrophysiology problem on a symmetry plane is
+        // physically identical to zeroGradient, but the geometric
+        // treatment differs; processor patches require additional
+        // parallel orchestration). Reject explicitly so that callers
+        // are not silently given an incomplete operator.
+        if
+        (
+            pp.type() == symmetryPolyPatch::typeName
+         || pp.type() == symmetryPlanePolyPatch::typeName
+         || pp.type() == processorPolyPatch::typeName
+        )
+        {
+            FatalErrorInFunction
+                << "Patch type '" << pp.type() << "' on patch "
+                << patchI << " is not yet handled by"
+                << " assembleStiffnessMatrixCoeffs. Supported types are:"
+                << " empty, zeroGradient, fixedValue, fixedVoltage."
+                << exit(FatalError);
+        }
+
+        const bool isFixedVoltage =
+            isA<fixedVoltageFvPatchScalarField>(Vp);
+        const bool isFixedValue =
+            isA<fixedValueFvPatchScalarField>(Vp);
+
+        if (!isFixedVoltage && !isFixedValue)
+        {
+            FatalErrorInFunction
+                << "Boundary field type '" << Vp.type() << "' on patch "
+                << patchI << " is not supported by"
+                << " assembleStiffnessMatrixCoeffs. Use fixedValue,"
+                << " fixedVoltage or zeroGradient."
+                << exit(FatalError);
+        }
+
+        if (!includePatchInStencils_[patchI])
+        {
+            FatalErrorInFunction
+                << "Patch " << patchI << " carries Dirichlet data but"
+                << " was not included in the stencil construction"
+                << " (includePatchInStencils_[patchI] == false). The"
+                << " face Gauss-point gradient coefficients therefore"
+                << " lack the ghost entry needed to absorb the"
+                << " prescribed value into rhs."
+                << exit(FatalError);
+        }
+
+        // For fixedVoltage we can request the prescribed value at
+        // each face Gauss point; for plain fixedValue we use the
+        // (constant per face) boundary value.
+        autoPtr<CompactListList<scalar>> patchQuadratureValues;
+        if (isFixedVoltage)
+        {
+            const fixedVoltageFvPatchScalarField& patchField =
+                refCast<const fixedVoltageFvPatchScalarField>(Vp);
+            patchQuadratureValues = patchField.evaluateQuadrature(faceQP);
+        }
+
+        forAll(pp, faceI)
+        {
+            const label globalFaceID = pp.start() + faceI;
+            const label P = mesh.owner()[globalFaceID];
+            const labelList& stencil = faceStencils[globalFaceID];
+            const tensor Cface = Cf.boundaryField()[patchI][faceI];
+            const vector Sface = Sf.boundaryField()[patchI][faceI];
+
+            // Interior stencil entries → matrix
+            forAll(stencil, m)
+            {
+                scalar flux_m = 0.0;
+                forAll(faceQP[globalFaceID], qpI)
+                {
+                    const vector& gc =
+                        faceGradCoeffs[globalFaceID][qpI][m];
+                    flux_m +=
+                        faceQW[globalFaceID][qpI]
+                       *(Sface & (Cface & gc));
+                }
+                sparseRows[P](stencil[m]) += flux_m;
+            }
+
+            // Ghost entry (last coefficient at index stencil.size())
+            // → goes to rhs[P], multiplied by the prescribed value at
+            // each Gauss point.
+            const label ghostID = stencil.size();
+            scalar ghostRhs = 0.0;
+            forAll(faceQP[globalFaceID], qpI)
+            {
+                const vector& gc =
+                    faceGradCoeffs[globalFaceID][qpI][ghostID];
+                const scalar bcVal =
+                    isFixedVoltage
+                  ? patchQuadratureValues()[faceI][qpI]
+                  : Vp[faceI];
+                ghostRhs +=
+                    faceQW[globalFaceID][qpI]
+                   *(Sface & (Cface & gc))
+                   *bcVal;
+            }
+            // K_{P, ghost} * bcVal is part of (K V)_P. We accumulate
+            // it into rhs[P] so that callers can apply their own time
+            // scheme prefactor (theta, dt, etc.) when transferring to
+            // the discrete RHS vector.
+            rhs[P] += ghostRhs;
+        }
+    }
+
+    // ============================================================
+    //   Flatten sparseRows -> aligned (label, scalar) lists per row
+    // ============================================================
+    forAll(sparseRows, P)
+    {
+        const Map<scalar>& row = sparseRows[P];
+        rowGlobalCols[P].setSize(row.size());
+        rowValues[P].setSize(row.size());
+
+        label k = 0;
+        forAllConstIter(Map<scalar>, row, iter)
+        {
+            rowGlobalCols[P][k] = iter.key();
+            rowValues[P][k] = iter.val();
+            ++k;
+        }
+    }
+
+    if (debug)
+    {
+        InfoInFunction << "end" << endl;
+    }
+}
 
 
 

@@ -97,6 +97,17 @@ private:
         //- Include patch in the stencils
         const boolList includePatchInStencils_;
 
+        //- Patches that should be treated like a symmetry plane for the
+        //  purpose of stencil construction (mirror-ghost cells with the
+        //  field value copied across the face). Use this for scalar fields
+        //  with zeroGradient BCs to recover full high-order convergence at
+        //  the boundary; the geometric polyPatch type alone (e.g. plain
+        //  "patch") does not carry that information, so the LRE caller
+        //  declares the relevant patch names through the dictionary entry
+        //  `mirrorPatches`. Patches listed here must also have
+        //  includePatchInStencils == false.
+        const boolList mirrorPatchInStencils_;
+
         //- Order of interpolation
         const label N_;
 
@@ -214,9 +225,6 @@ private:
         //- Return the least squares cell stencils
         const List<DynamicList<label>>& stencils() const;
 
-        //- Return the least squares global cell stencils
-        const labelListList& globalCellStencils() const;
-
         //- Weight funtcion
         scalar weight(const scalar d, const scalar maxDist) const;
 
@@ -283,15 +291,6 @@ private:
         //- Return the interpolation coefficients
         const CompactListList<scalar>& QRInterpCoeffs() const;
 
-        //- Return the gradient coefficients
-        const CompactListList<vector>& QRGradCoeffs() const;
-
-        //- Return the cell centres Hessian coeffs
-        const CompactListList<symmTensor>&  cellHessianCoeffs() const;
-
-        //- Return the cell centres third derivatice coeffs
-        const CompactListList<symmTensor3Order>& cellThirdDerivCoeffs() const;
-
         //- Return the cell boundary face indices
         const List<DynamicList<label>>& stencilsBoundaryFaces() const;
 
@@ -329,6 +328,16 @@ private:
             Map<Type>& globalField
         ) const;
 
+
+        //- Build mirrorPatchInStencils_ from the dictionary entry
+        //  `mirrorPatches` (a wordList of patch names). Unknown names
+        //  trigger a FatalError so that typos are not silently ignored.
+        //  If the entry is absent, the returned list is all-false.
+        static boolList lookupMirrorPatchInStencils
+        (
+            const fvMesh& mesh,
+            const dictionary& dict
+        );
 
         //- Disallow default bitwise copy construct
         LRE(const LRE&);
@@ -435,6 +444,18 @@ public:
         
         // Edit Pablo C
 
+            //- Return the least squares global cell stencils
+            const labelListList& globalCellStencils() const;
+
+            //- Return the gradient coefficients
+            const CompactListList<vector>& QRGradCoeffs() const;
+            
+            //- Return the cell centres Hessian coeffs
+            const CompactListList<symmTensor>&  cellHessianCoeffs() const;
+
+            //- Return the cell centres third derivative coeffs
+            const CompactListList<symmTensor3Order>& cellThirdDerivCoeffs() const;
+
             //- Calculate the gradient of a volScalarField
             tmp<volVectorField> grad(const volScalarField& V) const;
 
@@ -460,13 +481,100 @@ public:
             //  decomposition using the global cell stencils
             tmp<volVectorField> gradGlobalCholesky(const volScalarField& V) const;
 
+            //- Integrate a vector field already evaluated at face Gauss
+            //  points into a surfaceVectorField, contracting the quadrature
+            //  vector with the conductivity tensor evaluated at the face.
+            //
+            //  Parameters:
+            //    quadVector — for each face, the list of vector values at
+            //                 each face Gauss point. Caller is responsible
+            //                 for storing here the gradient (or any vector)
+            //                 evaluated at the GP.
+            //    quadW      — face Gauss weights (use faceQuadWeight()).
+            //    mesh       — finite-volume mesh.
+            //    Cf         — conductivity tensor interpolated at the faces
+            //                 (e.g. fvc::interpolate(conductivity)). Using
+            //                 a surfaceTensorField avoids the previous bug
+            //                 of evaluating C at the owner cell only.
+            //
+            //  The output dimensions are conductivity.dimensions() *
+            //  quadVector.dimensions() * dimArea (since the Gauss weight
+            //  already carries the face Jacobian, the area factor here is
+            //  implicit in quadW).
             surfaceVectorField surfaceIntegrateVector
             (
                 const List<List<vector>>& quadVector,
                 const CompactListList<scalar>& quadW,
                 const fvMesh& mesh,
-                const volTensorField& conductivity
+                const surfaceTensorField& Cf
             );
+
+            //- Lumped (diagonal) mass matrix for a scalar transport
+            //  equation rho c dV/dt = ... :
+            //
+            //      M_PP = rhoCp[P] * volume(P)
+            //
+            //  Off-diagonal entries are zero by construction. Callers
+            //  typically combine this with the stiffness matrix assembled by
+            //  assembleStiffnessMatrixCoeffs() to build A = M/dt - theta*K
+            //  inside a theta-method time stepper.
+            tmp<scalarField> assembleLumpedMassMatrix
+            (
+                const volScalarField& rhoCp
+            ) const;
+
+            //- Assemble the stiffness matrix entries for the symmetric
+            //  diffusion-like operator
+            //
+            //      (K V)_P = integral over dOmega_P of n . (Cf . grad V) dA
+            //
+            //  using LRE face-Gauss quadrature. For each local owner cell P,
+            //  the routine fills:
+            //
+            //      rowGlobalCols[P] — global cell indices that contribute to
+            //                         row P of K (columns of the sparse row).
+            //      rowValues[P]     — corresponding scalar K_{P,m} entries
+            //                         aligned with rowGlobalCols[P].
+            //      rhs[P]           — running sum of the Dirichlet boundary
+            //                         contribution that has already been
+            //                         absorbed into the right-hand side
+            //                         (i.e. K times the prescribed boundary
+            //                         value at fixedValue/fixedVoltage
+            //                         patches). Caller adds rhs to the RHS
+            //                         of the linear system.
+            //
+            //  Sign convention: K_{P,m} is the *positive* assembly of the
+            //  boundary integral on the LHS, so the discrete equation reads
+            //
+            //      M/dt * V^{n+1} = M/dt * V^n + theta * K V^{n+1}
+            //                                 + (1-theta) * K V^n
+            //                                 + theta * rhs^{n+1}
+            //                                 + (1-theta) * rhs^n + S
+            //
+            //  for a Crank-Nicolson-like scheme. The user adapts signs as
+            //  required by the scheme.
+            //
+            //  Boundary handling:
+            //    empty patches        — skipped.
+            //    zeroGradient patches — contribute zero to K and rhs.
+            //    fixedValue / fixedVoltage — the ghost stencil entry built
+            //      by calcGlobalQRFaceGPCoeffs is folded into rhs[P] using
+            //      the prescribed face/Gauss-point value.
+            //    symmetry / processor — currently not supported in this
+            //      assembly path (rejected with FatalError).
+            //
+            //  Cf must be supplied already interpolated onto the faces
+            //  (e.g. fvc::interpolate(C)). The face Gauss weights are
+            //  normalised to 1 over the face, so the face area |Sf| is
+            //  applied explicitly inside this routine.
+            void assembleStiffnessMatrixCoeffs
+            (
+                const volScalarField& V,
+                const surfaceTensorField& Cf,
+                List<List<label>>& rowGlobalCols,
+                List<List<scalar>>& rowValues,
+                scalarField& rhs
+            ) const;
 };
 
 
