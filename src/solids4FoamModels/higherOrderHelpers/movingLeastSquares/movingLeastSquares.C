@@ -433,7 +433,16 @@ movingLeastSquares::QRSolution movingLeastSquares::QRSolve
            * Bhat.diagonal().transpose().array()
          ).matrix();
 
-     result.A = Rbar.colPivHouseholderQr().solve(QbarBhat);
+     if (rankTolerance_ > 0)
+     {
+         Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixXd> cod(Rbar);
+         cod.setThreshold(rankTolerance_);
+         result.A = cod.solve(QbarBhat);
+     }
+     else
+     {
+         result.A = Rbar.colPivHouseholderQr().solve(QbarBhat);
+     }
 
      if(calcConditionNumber_)
      {
@@ -1088,6 +1097,7 @@ movingLeastSquares::movingLeastSquares
     (
         dict.lookupOrDefault<Switch>("calcConditionNumber", false)
     ),
+    rankTolerance_(dict.lookupOrDefault<scalar>("rankTolerance", 0)),
     cellInterpCoeffsPtr_(),
     cellGradCoeffsPtr_(),
     cellSecondGradCoeffsPtr_(),

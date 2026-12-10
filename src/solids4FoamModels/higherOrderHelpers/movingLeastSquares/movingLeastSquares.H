@@ -118,6 +118,15 @@ private:
         //  Very expensive but useful, use only for debugging purposes
         const Switch calcConditionNumber_;
 
+        //- Relative rank threshold for the small triangular solve in QRSolve
+        //  A pivot below rankTolerance times the largest one is treated as
+        //  zero and the minimum-norm solution is returned, so a stencil that
+        //  cannot resolve a monomial (e.g. only three distinct coordinates
+        //  along one axis for a cubic fit) gives bounded coefficients instead
+        //  of ones amplified by a pivot that is zero up to round-off.
+        //  0 (default) keeps the previous solve, bit for bit.
+        const scalar rankTolerance_;
+
         //- Cell centre interpolation coefficients
         mutable autoPtr<CompactListList<scalar>>  cellInterpCoeffsPtr_;
 
